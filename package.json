@@ -1,0 +1,30 @@
+{
+  "name": "voice-alert",
+  "version": "1.0.0",
+  "description": "Unified macOS voice alert CLI & local Web UI powered by DeepSeek TTS with pitch-preserving speed control (WSOLA / FFmpeg atempo) and Claude Code / Codex / Antigravity integrations.",
+  "type": "module",
+  "bin": {
+    "voice-alert": "./bin/voice-alert"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "keywords": [
+    "deepseek",
+    "tts",
+    "macos",
+    "voice-alert",
+    "wsola",
+    "claude-code",
+    "codex",
+    "antigravity"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Venompool888/voice-alert.git"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

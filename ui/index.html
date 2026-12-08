@@ -1,0 +1,345 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <title>Voice Alert · 统一语音提醒控制台</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar card">
+      <div class="brand-group">
+        <div class="brand-mark" aria-hidden="true">VA</div>
+        <div>
+          <h1>Voice Alert 统一语音提醒</h1>
+          <p class="subtitle">DeepSeek TTS + macOS 本地兜底 · Claude Code / Codex / Antigravity 共用</p>
+        </div>
+      </div>
+      <div class="status-controls">
+        <span id="engine-badge" class="badge badge-accent">DeepSeek TTS</span>
+        <span id="runtime-badge" class="badge badge-neutral">空闲</span>
+        <span id="volume-badge" class="badge badge-neutral">音量 --</span>
+        <button type="button" id="btn-stop" class="btn btn-danger">停止播报</button>
+      </div>
+    </header>
+
+    <section class="quick-bar card" aria-label="快速控制栏">
+      <div class="quick-item">
+        <label class="switch-row" for="toggle-muted">
+          <input type="checkbox" id="toggle-muted">
+          <span>全局静音（保留横幅）</span>
+        </label>
+      </div>
+      <div class="quick-item">
+        <label class="switch-row" for="toggle-watch">
+          <input type="checkbox" id="toggle-watch">
+          <span id="watch-label">待命模式：关</span>
+        </label>
+      </div>
+      <div class="quick-item mode-switcher">
+        <span class="field-label-inline">触发模式：</span>
+        <div class="segmented" role="group" aria-label="触发模式切换">
+          <button type="button" class="seg-btn" id="mode-smart" data-mode="smart">离开检测 (Smart)</button>
+          <button type="button" class="seg-btn" id="mode-direct" data-mode="direct">极简直出 (Direct)</button>
+        </div>
+      </div>
+    </section>
+
+    <main class="grid-main">
+      <!-- 试听与测试 -->
+      <section class="card">
+        <div class="card-head">
+          <h2>快速测试与试听</h2>
+          <span id="test-metrics" class="meta-text">点击下方按钮实时试听 DeepSeek 语音</span>
+        </div>
+
+        <div class="preset-row" aria-label="一键场景预设">
+          <button type="button" class="btn btn-chip" data-preset="approve">审批提醒</button>
+          <button type="button" class="btn btn-chip" data-preset="code">验证码 483921</button>
+          <button type="button" class="btn btn-chip" data-preset="done">任务完成</button>
+          <button type="button" class="btn btn-chip" data-preset="urgent">紧急求助</button>
+        </div>
+
+        <form id="test-form" class="form-stack">
+          <div class="form-row-2">
+            <label class="field">
+              <span>播报风格</span>
+              <select id="test-style">
+                <option value="done">任务完成 (done)</option>
+                <option value="approve">等待批准 (approve)</option>
+                <option value="code">验证码慢读 (code)</option>
+                <option value="urgent">紧急处理 (urgent)</option>
+                <option value="progress">进度提醒 (progress)</option>
+                <option value="plain">纯前缀播报 (plain)</option>
+                <option value="raw">原样直读 (raw)</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>音色覆盖</span>
+              <select id="test-voice">
+                <option value="">跟随默认设置</option>
+                <option value="stella">stella · 海星（女声）</option>
+                <option value="tide">tide · 暗潮（男声）</option>
+              </select>
+            </label>
+          </div>
+
+          <div class="form-row-2">
+            <label class="field">
+              <span>模拟来源</span>
+              <select id="test-source">
+                <option value="ui">控制台 (ui)</option>
+                <option value="antigravity">Antigravity</option>
+                <option value="claude">Claude Code</option>
+                <option value="codex">Codex</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>项目名（可选）</span>
+              <input type="text" id="test-project" placeholder="例如：voice-alert">
+            </label>
+          </div>
+
+          <label class="field">
+            <span>播报内容（验证码模式请只填数字）</span>
+            <input type="text" id="test-text" value="构建和测试全部通过，请回来查看。">
+          </label>
+
+          <div class="speed-preview-box">
+            <div class="speed-preview-head">
+              <label for="test-speed">本次试听语速（不变调）：<strong id="test-speed-val">1.00x</strong></label>
+              <div class="preset-row speed-chips" aria-label="快捷倍速">
+                <button type="button" class="btn btn-chip btn-speed" data-speed="0.85">0.85x</button>
+                <button type="button" class="btn btn-chip btn-speed" data-speed="1">1.0x</button>
+                <button type="button" class="btn btn-chip btn-speed" data-speed="1.25">1.25x</button>
+                <button type="button" class="btn btn-chip btn-speed" data-speed="1.5">1.5x</button>
+                <button type="button" class="btn btn-chip btn-speed" data-speed="1.8">1.8x</button>
+              </div>
+            </div>
+            <input type="range" id="test-speed" min="0.5" max="2.2" step="0.05" value="1">
+          </div>
+
+          <div class="action-row">
+            <label class="switch-row" for="test-nobanner">
+              <input type="checkbox" id="test-nobanner">
+              <span>试听时不弹通知横幅</span>
+            </label>
+            <button type="submit" id="btn-test-play" class="btn btn-primary">试听播报</button>
+          </div>
+        </form>
+      </section>
+
+      <!-- DeepSeek API 与语音设置 -->
+      <section class="card">
+        <div class="card-head">
+          <h2>DeepSeek API 与语音设置</h2>
+          <span id="key-status-pill" class="badge badge-neutral">检查中...</span>
+        </div>
+
+        <form id="api-form" class="form-stack">
+          <div class="form-row-2">
+            <label class="field">
+              <span>主语音引擎</span>
+              <select id="cfg-engine">
+                <option value="deepseek">DeepSeek TTS（本地 say 兜底）</option>
+                <option value="say">仅 macOS 本地 say</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>服务商模式</span>
+              <select id="cfg-provider">
+                <option value="official">DeepSeek 官方 API</option>
+                <option value="custom">兼容代理 / 自定义 Base URL</option>
+              </select>
+            </label>
+          </div>
+
+          <label class="field" id="custom-url-wrap">
+            <span>Base URL（兼容模式或自定义地址）</span>
+            <input type="url" id="cfg-baseurl" placeholder="https://api.deepseek.com">
+          </label>
+
+          <div class="form-row-2">
+            <label class="field">
+              <span>DeepSeek 音色</span>
+              <select id="cfg-voiceid">
+                <option value="stella">stella · 海星（女声，默认）</option>
+                <option value="tide">tide · 暗潮（男声）</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>提示语言</span>
+              <select id="cfg-lang">
+                <option value="zh">中文 (zh)</option>
+                <option value="en">English (en)</option>
+                <option value="ja">日本語 (ja)</option>
+                <option value="ko">한국어 (ko)</option>
+              </select>
+            </label>
+          </div>
+
+          <div class="form-row-2">
+            <label class="field">
+              <span>变速不变调语速（WSOLA / atempo）：<strong id="cloud-rate-val">1.00x</strong></span>
+              <input type="range" id="cfg-cloudrate" min="0.5" max="2.2" step="0.05" value="1">
+            </label>
+            <label class="field">
+              <span>兜底 say 语速：<strong id="say-rate-val">185</strong></span>
+              <input type="range" id="cfg-sayrate" min="120" max="260" step="5" value="185">
+            </label>
+          </div>
+
+          <div class="form-row-2">
+            <label class="field">
+              <span>变速算法后端 <small id="ffmpeg-hint" class="meta-text"></small></span>
+              <select id="cfg-dsp">
+                <option value="auto">自动（优先 FFmpeg atempo，否则内置 WSOLA）</option>
+                <option value="wsola">内置 WSOLA（纯 JS 零依赖）</option>
+                <option value="ffmpeg">FFmpeg atempo</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>长停顿压缩上限 (ms)</span>
+              <input type="number" id="cfg-maxpause" min="80" max="1000" step="20" value="240">
+            </label>
+          </div>
+
+          <label class="switch-row" for="cfg-trimsilence">
+            <input type="checkbox" id="cfg-trimsilence">
+            <span>智能静音裁切（自动剪掉首尾空白并压缩长停顿）</span>
+          </label>
+
+          <label class="field">
+            <span>macOS 本地兜底音色</span>
+            <select id="cfg-sayvoice">
+              <option value="">自动选择中文音色</option>
+            </select>
+          </label>
+
+          <div class="action-row">
+            <button type="submit" class="btn btn-primary">保存语音配置</button>
+          </div>
+        </form>
+
+        <hr class="divider">
+
+        <form id="key-form" class="form-stack">
+          <label class="field">
+            <span>API Key 管理（当前：<code id="key-masked-label">未配置</code>，保存权限 0600）</span>
+            <input type="password" id="input-apikey" autocomplete="off" placeholder="输入新的 sk-... 密钥（留空点击清除可删除）">
+          </label>
+          <div class="action-row">
+            <button type="submit" class="btn btn-secondary">保存 Key</button>
+            <button type="button" id="btn-clear-key" class="btn btn-ghost">清除 Key</button>
+            <button type="button" id="btn-test-key" class="btn btn-primary">测试连通性</button>
+          </div>
+        </form>
+      </section>
+
+      <!-- 行为与离开检测 -->
+      <section class="card">
+        <div class="card-head">
+          <h2>行为与离开检测策略</h2>
+          <span id="cache-info" class="meta-text">缓存：--</span>
+        </div>
+
+        <form id="behavior-form" class="form-stack">
+          <div class="form-row-2">
+            <label class="field">
+              <span>离开检测空闲阈值 (秒)</span>
+              <input type="number" id="cfg-idleafter" min="1" max="600">
+            </label>
+            <label class="field">
+              <span>防叠播去重窗口 (秒)</span>
+              <input type="number" id="cfg-dedupe" min="0" max="600">
+            </label>
+          </div>
+
+          <div class="form-row-3">
+            <label class="field">
+              <span>初期重喊间隔 (秒)</span>
+              <input type="number" id="cfg-naggap1" min="5" max="600">
+            </label>
+            <label class="field">
+              <span>后期放慢间隔 (秒)</span>
+              <input type="number" id="cfg-naggap2" min="10" max="1800">
+            </label>
+            <label class="field">
+              <span>最长守望时长 (秒)</span>
+              <input type="number" id="cfg-nagmax" min="30" max="7200">
+            </label>
+          </div>
+
+          <div class="form-row-2">
+            <label class="field">
+              <span>自动提亮最低音量：<strong id="min-vol-val">45%</strong></span>
+              <input type="range" id="cfg-minvol" min="10" max="100" step="5" value="45">
+            </label>
+            <label class="field">
+              <span>待命默认时长 (小时)</span>
+              <input type="number" id="cfg-watchhours" min="1" max="24">
+            </label>
+          </div>
+
+          <div class="checkbox-grid">
+            <label class="switch-row" for="cfg-autovolume">
+              <input type="checkbox" id="cfg-autovolume">
+              <span>播报时临时取消静音/拉高音量</span>
+            </label>
+            <label class="switch-row" for="cfg-chime">
+              <input type="checkbox" id="cfg-chime">
+              <span>播放系统提示音</span>
+            </label>
+            <label class="switch-row" for="cfg-banner">
+              <input type="checkbox" id="cfg-banner">
+              <span>弹出 macOS 通知横幅</span>
+            </label>
+            <label class="switch-row" for="cfg-approval">
+              <input type="checkbox" id="cfg-approval">
+              <span>启用 Claude / Codex 审批自动提醒</span>
+            </label>
+            <label class="switch-row" for="cfg-agyhook">
+              <input type="checkbox" id="cfg-agyhook">
+              <span>启用 Antigravity 提问自动提醒</span>
+            </label>
+          </div>
+
+          <div class="action-row">
+            <button type="button" id="btn-clear-cache" class="btn btn-secondary">清理 WAV 缓存</button>
+            <button type="submit" class="btn btn-primary">保存行为设置</button>
+          </div>
+        </form>
+      </section>
+
+      <!-- 三端接入状态 -->
+      <section class="card">
+        <div class="card-head">
+          <h2>AI 工具统一接入状态</h2>
+          <button type="button" id="btn-refresh-integ" class="btn btn-ghost btn-sm">刷新</button>
+        </div>
+        <div id="cli-integ-box" class="integ-cli"></div>
+        <div id="agents-integ-list" class="integ-list"></div>
+      </section>
+    </main>
+
+    <!-- 历史记录 -->
+    <section class="card history-card">
+      <div class="card-head">
+        <h2>最近播报记录</h2>
+        <div class="action-inline">
+          <button type="button" id="btn-refresh-history" class="btn btn-ghost btn-sm">刷新</button>
+          <button type="button" id="btn-clear-history" class="btn btn-ghost btn-sm">清空记录</button>
+        </div>
+      </div>
+      <div id="history-list" class="history-list">
+        <p class="meta-text">加载中...</p>
+      </div>
+    </section>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

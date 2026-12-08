@@ -1,0 +1,450 @@
+#!/usr/bin/env node
+import { execFile, spawn } from 'node:child_process';
+import fs from 'node:fs';
+import readline from 'node:readline';
+import { promisify } from 'node:util';
+import { detectChineseSayVoice, getVolumeState } from '../src/audio.mjs';
+import {
+  getApiKey,
+  getWatchStatus,
+  loadConfig,
+  maskApiKey,
+  setApiKey,
+  setConfigKeyValue,
+  setWatchMode,
+  updateConfig,
+} from '../src/config.mjs';
+import { findFfmpegBin } from '../src/dsp.mjs';
+import {
+  clearHistory,
+  dispatchAlert,
+  getRuntimeState,
+  readHistory,
+  resolveNag,
+  stopAll,
+} from '../src/engine.mjs';
+import { getIntegrationStatus } from '../src/integrations.mjs';
+import { CONFIG_DIR, CONFIG_FILE, DEEPSEEK_KEY_FILE } from '../src/paths.mjs';
+import { startWebServer } from '../src/server.mjs';
+import { checkConnection, clearCache, getCacheStats } from '../src/tts.mjs';
+
+const execFileAsync = promisify(execFile);
+const VERSION = '1.0.0';
+
+function printHelp() {
+  console.log(`voice-alert v${VERSION} — 统一 macOS 语音提醒工具（DeepSeek TTS + WSOLA/FFmpeg 变速不变调）
+
+用法:
+  voice-alert [选项] "要播报的内容"
+  voice-alert --code 483921 [--from claude|codex|antigravity] [--project 名称]
+  voice-alert --approve ["说明"] [--from claude|codex|antigravity] [--project 名称]
+
+子命令:
+  ui [--port 3847] [--no-open]   启动本地 Web 设置与控制台页面
+  test [选项] [文本]             立即测试播报（支持 --speed / --dsp / --voice）
+  stop                           立即停止当前播放与重复提醒循环
+  mute [on|off|status]           全局静音开关（静音时仍可弹通知横幅）
+  watch [on [小时]|off|status]   待命模式开关（默认 4 小时）
+  mode [smart|direct]            切换触发模式：smart=离开检测 / direct=极简直出
+  status                         查看当前引擎、音量、待命/静音与播放状态
+  history [-n 20]                查看最近播报历史（history clear 清空）
+  config [show|set <k> <v>|set-key]  查看或修改配置 / 安全录入 API Key
+  doctor [--test]                诊断环境、API Key、各工具接入状态（--test 实测联网）
+
+选项:
+  --from <来源>                  来源标识：claude | codex | antigravity | cli
+  --project <名称>               项目名（播报时提示「某某项目」）
+  --style <风格>                 done | progress | code | approve | urgent | plain | raw
+  --mode <smart|direct>          覆盖本次触发模式
+  --now, --direct                等价于 --mode direct（立即播报，不做离开等待）
+  --away, --smart                等价于 --mode smart（键鼠空闲检测 + 回来即停）
+  --voice <stella|tide|名>       DeepSeek 音色 (stella 女声 / tide 男声) 或 macOS say 音色
+  --speed <0.5..2.5>             变速不变调倍率（WSOLA / FFmpeg atempo，默认跟随配置）
+  --trim-silence                 开启首尾静音裁切与长停顿压缩
+  --no-trim-silence              关闭静音裁切
+  --dsp <auto|wsola|ffmpeg>      变速算法后端（auto 优先 ffmpeg，否则内置 WSOLA）
+  -o, --output <path.wav>        导出处理后的 WAV 文件
+  --no-play                      仅合成/导出，不播放声音
+  --engine <deepseek|say>        强制指定语音引擎
+  --rate <N>                     macOS say 语速（默认 185）
+  --repeat <N>                   direct 模式重复次数（code/urgent 默认 2，其余默认 1）
+  --interval <秒>                direct 模式重复间隔秒数（默认 20）
+  --no-chime                     不播放系统提示音
+  --no-banner                    不弹出 macOS 通知横幅
+  --keep-volume                  不自动拉高音量或临时取消静音
+  --force                        忽略防叠播与静音限制强制播报
+  --wait                         前台等待播报完成后再返回
+  -V, --version                  显示版本号
+  -h, --help                     显示帮助`);
+}
+
+function readHiddenKeyPrompt(promptText) {
+  return new Promise((resolve) => {
+    if (!process.stdin.isTTY) {
+      let data = '';
+      process.stdin.setEncoding('utf8');
+      process.stdin.on('data', (chunk) => { data += chunk; });
+      process.stdin.on('end', () => resolve(data.trim()));
+      return;
+    }
+    const rl = readline.createInterface({ input: process.stdin, output: process.stdout, terminal: true });
+    const origWrite = rl._writeToOutput;
+    rl._writeToOutput = function _writeToOutput(str) {
+      if (str.includes(promptText) || str === '\n' || str === '\r\n') {
+        origWrite.call(this, str);
+      }
+    };
+    rl.question(promptText, (answer) => {
+      rl.close();
+      process.stdout.write('\n');
+      resolve(answer.trim());
+    });
+  });
+}
+
+function formatLocalTime(iso) {
+  const d = new Date(iso || '');
+  if (Number.isNaN(d.getTime())) return String(iso || '');
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+async function cmdStatus() {
+  const cfg = loadConfig();
+  const key = getApiKey(cfg.provider);
+  const watch = getWatchStatus();
+  const runtime = getRuntimeState();
+  const cache = getCacheStats();
+  const vol = await getVolumeState();
+  const ffmpeg = findFfmpegBin();
+
+  console.log(`version : ${VERSION}`);
+  console.log(`engine  : ${cfg.engine} (${cfg.provider}, voice=${cfg.voiceId}, speed=${cfg.cloudRate}x)`);
+  console.log(`dsp     : ${cfg.dspEngine}${ffmpeg ? ` (ffmpeg=${ffmpeg})` : ' (built-in WSOLA)'}, trimSilence=${cfg.trimSilence} (maxPause=${cfg.maxPauseMs}ms)`);
+  console.log(`apiKey  : ${key ? maskApiKey(key) : '未配置'}`);
+  console.log(`mode    : ${cfg.mode}${cfg.muted ? ' [全局静音]' : ''}`);
+  console.log(`watch   : ${watch.active ? `开启（剩 ${watch.remainingMin} 分钟）` : '关闭'}`);
+  console.log(`volume  : ${vol.ok ? `${vol.volume}% (muted=${vol.muted})` : '未知'}`);
+  console.log(`cache   : ${cache.files} 个 WAV (${(cache.totalBytes / 1024).toFixed(1)} KB)`);
+  console.log(`runtime : ${runtime.nagging ? `离开守望中 (${runtime.nagSource})` : runtime.playing ? '正在播报' : '空闲'}`);
+
+  const recent = readHistory(5);
+  if (recent.length > 0) {
+    console.log('recent  :');
+    for (const r of recent) {
+      const time = formatLocalTime(r.ts);
+      console.log(`  - [${time}] (${r.source}${r.project ? `/${r.project}` : ''}) ${r.style}/${r.outcome}: ${r.text}`);
+    }
+  }
+}
+
+async function cmdDoctor(args) {
+  const runLiveTest = args.includes('--test');
+  const cfg = loadConfig();
+  const key = getApiKey(cfg.provider);
+  const vol = await getVolumeState();
+  const zhVoice = await detectChineseSayVoice();
+  const cache = getCacheStats();
+  const integ = getIntegrationStatus();
+  const ffmpeg = findFfmpegBin();
+
+  let osVer = 'macOS';
+  try {
+    const { stdout } = await execFileAsync('/usr/bin/sw_vers', ['-productVersion'], { timeout: 2000 });
+    osVer = `macOS ${stdout.trim()} (${process.arch})`;
+  } catch {}
+
+  console.log(`系统     : ${osVer}`);
+  console.log(`Node     : ${process.version} (${process.execPath})`);
+  console.log(`配置目录 : ${CONFIG_DIR}`);
+  console.log(`主引擎   : ${cfg.engine} / provider=${cfg.provider} / voice=${cfg.voiceId} / speed=${cfg.cloudRate}x / mode=${cfg.mode}`);
+  console.log(`变速算法 : dsp=${cfg.dspEngine} | trimSilence=${cfg.trimSilence} (${cfg.maxPauseMs}ms) | ffmpeg=${ffmpeg || '未安装（使用内置 WSOLA）'}`);
+  console.log(`API Key  : ${key ? `已就绪 (${maskApiKey(key)})` : `未配置（可运行 voice-alert config set-key 或在 ${DEEPSEEK_KEY_FILE} 写入）`}`);
+  console.log(`本地兜底 : say ${zhVoice || '系统默认'} (rate=${cfg.sayRate})`);
+  console.log(`系统音量 : ${vol.ok ? `${vol.volume}% (muted=${vol.muted})` : '无法读取'}`);
+  console.log(`WAV 缓存 : ${cache.files} 文件 (${(cache.totalBytes / 1024).toFixed(1)} KB)`);
+  console.log('工具接入 :');
+  console.log(`  - CLI 入口 : ${integ.cli.installed ? `OK (${integ.cli.path})` : `缺失 (${integ.cli.path})`}`);
+  for (const agent of integ.agents) {
+    console.log(`  - ${agent.name.padEnd(11)} : skill=${agent.skillInstalled ? 'OK' : '缺失'} | hook=${agent.hookConfigured ? 'OK' : '未配'}`);
+  }
+
+  if (runLiveTest) {
+    console.log('正在实测 DeepSeek TTS 连通性...');
+    const res = await checkConnection({ provider: cfg.provider, baseUrl: cfg.baseUrl, voiceId: cfg.voiceId });
+    if (res.ok) {
+      console.log(`DeepSeek TTS : OK (HTTP ${res.status}, ${res.latencyMs}ms, ${res.bytes} bytes WAV)`);
+    } else {
+      console.error(`DeepSeek TTS : FAIL (${res.error})`);
+      process.exitCode = 1;
+    }
+  }
+}
+
+async function cmdConfig(args) {
+  const action = args[0] || 'show';
+  if (action === 'show') {
+    const cfg = loadConfig();
+    const key = getApiKey(cfg.provider);
+    console.log(JSON.stringify({ ...cfg, apiKeyMasked: key ? maskApiKey(key) : '' }, null, 2));
+    console.log(`\n配置文件: ${CONFIG_FILE}`);
+    return;
+  }
+  if (action === 'set') {
+    const [, key, ...rest] = args;
+    if (!key || rest.length === 0) {
+      console.error('用法: voice-alert config set <key> <value>');
+      process.exit(2);
+    }
+    const updated = setConfigKeyValue(key, rest.join(' '));
+    console.log(`已更新 ${key} = ${JSON.stringify(updated[key])}`);
+    return;
+  }
+  if (action === 'set-key') {
+    const providerIdx = args.indexOf('--provider');
+    const provider = providerIdx !== -1 && args[providerIdx + 1] === 'custom' ? 'custom' : 'official';
+    const keyVal = await readHiddenKeyPrompt(`请输入 ${provider === 'custom' ? '自定义' : 'DeepSeek'} API Key (不会回显): `);
+    if (!keyVal) {
+      console.error('未收到有效的 API Key');
+      process.exit(2);
+    }
+    setApiKey(provider, keyVal);
+    console.log(`已保存 ${provider} API Key (${maskApiKey(keyVal)})，权限 0600`);
+    return;
+  }
+  console.error(`未知 config 操作: ${action}`);
+  process.exit(2);
+}
+
+async function cmdUi(args) {
+  let port = 3847;
+  let openBrowser = true;
+  for (let i = 0; i < args.length; i += 1) {
+    if (args[i] === '--port' && args[i + 1]) {
+      port = Number.parseInt(args[i + 1], 10) || 3847;
+      i += 1;
+    } else if (args[i] === '--no-open') {
+      openBrowser = false;
+    }
+  }
+
+  const started = await startWebServer({ port });
+  console.log(`voice-alert Web 控制台已启动: ${started.url}`);
+  console.log('按 Ctrl+C 退出服务');
+
+  if (openBrowser) {
+    try {
+      const child = spawn('/usr/bin/open', [started.url], { detached: true, stdio: 'ignore' });
+      child.unref();
+    } catch {}
+  }
+
+  const shutdown = () => {
+    started.server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 500).unref();
+  };
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+}
+
+function parseAlertArgs(argv) {
+  const opts = {
+    style: 'progress',
+    text: '',
+    hasExplicitText: false,
+  };
+  const positional = [];
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    const next = () => {
+      if (i + 1 >= argv.length) throw new Error(`选项 ${arg} 缺少参数值`);
+      i += 1;
+      return argv[i];
+    };
+
+    switch (arg) {
+      case '--from': opts.source = next(); break;
+      case '--project': opts.project = next(); break;
+      case '--style': opts.style = next(); break;
+      case '--mode': opts.mode = next(); break;
+      case '--now':
+      case '--direct': opts.mode = 'direct'; break;
+      case '--away':
+      case '--smart': opts.mode = 'smart'; break;
+      case '--voice': opts.voice = next(); break;
+      case '--speed': opts.speed = Number(next()); break;
+      case '--trim-silence': opts.trimSilence = true; break;
+      case '--no-trim-silence': opts.trimSilence = false; break;
+      case '--dsp': opts.dspEngine = next(); break;
+      case '-o':
+      case '--output': opts.output = next(); break;
+      case '--no-play': opts.noPlay = true; break;
+      case '--engine': opts.engine = next(); break;
+      case '--rate': opts.rate = Number(next()); break;
+      case '--repeat': opts.repeat = Number(next()); break;
+      case '--interval': opts.interval = Number(next()); break;
+      case '--code': opts.style = 'code'; opts.text = next(); opts.hasExplicitText = true; break;
+      case '--approve': opts.style = 'approve'; opts.text = next(); opts.hasExplicitText = true; break;
+      case '--no-chime': opts.noChime = true; break;
+      case '--no-banner': opts.noBanner = true; break;
+      case '--keep-volume': opts.keepVolume = true; break;
+      case '--force': opts.force = true; break;
+      case '--wait': opts.wait = true; break;
+      default:
+        if (arg.startsWith('-')) {
+          throw new Error(`未知选项: ${arg}`);
+        }
+        positional.push(arg);
+    }
+  }
+
+  if (!opts.hasExplicitText && positional.length > 0) {
+    opts.text = positional.join(' ');
+  }
+  return opts;
+}
+
+async function main() {
+  const argv = process.argv.slice(2);
+  if (argv.length === 0 || argv[0] === '--help' || argv[0] === '-h' || argv[0] === 'help') {
+    printHelp();
+    return;
+  }
+  if (argv[0] === '--version' || argv[0] === '-V') {
+    console.log(`voice-alert ${VERSION}`);
+    return;
+  }
+
+  const sub = argv[0];
+  const rest = argv.slice(1);
+
+  switch (sub) {
+    case 'ui':
+      await cmdUi(rest);
+      return;
+    case 'status':
+      await cmdStatus();
+      return;
+    case 'doctor':
+      await cmdDoctor(rest);
+      return;
+    case 'stop': {
+      stopAll();
+      console.log('已停止当前语音播报与离开提醒循环');
+      return;
+    }
+    case 'resolve': {
+      const ok = resolveNag(rest[0] || '');
+      console.log(ok ? '已结束对应来源的离开提醒' : '当前无匹配的离开提醒');
+      return;
+    }
+    case 'mute': {
+      const act = rest[0] || 'status';
+      if (act === 'on') {
+        updateConfig({ muted: true });
+        stopAll();
+        console.log('全局静音：开（仅保留系统通知横幅）');
+      } else if (act === 'off') {
+        updateConfig({ muted: false });
+        console.log('全局静音：关');
+      } else {
+        const cfg = loadConfig();
+        console.log(`全局静音：${cfg.muted ? '开' : '关'}`);
+      }
+      return;
+    }
+    case 'watch': {
+      const act = rest[0] || 'status';
+      if (act === 'on') {
+        const hours = rest[1] ? Number(rest[1]) : undefined;
+        const w = setWatchMode(true, hours);
+        const until = new Date(w.expiresAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
+        console.log(`待命模式：开，预计到 ${until} 自动结束（约 ${w.remainingMin} 分钟）`);
+      } else if (act === 'off') {
+        setWatchMode(false);
+        console.log('待命模式：关');
+      } else {
+        const w = getWatchStatus();
+        console.log(w.active ? `待命模式：开（还剩 ${w.remainingMin} 分钟）` : '待命模式：关');
+      }
+      return;
+    }
+    case 'mode': {
+      const m = rest[0];
+      if (!m || m === 'status') {
+        console.log(`当前默认模式：${loadConfig().mode}`);
+        return;
+      }
+      if (m !== 'smart' && m !== 'direct') {
+        console.error('用法: voice-alert mode [smart|direct]');
+        process.exit(2);
+      }
+      updateConfig({ mode: m });
+      console.log(`已切换为 ${m === 'smart' ? '离开检测模式 (smart)' : '极简直出模式 (direct)'}`);
+      return;
+    }
+    case 'history': {
+      if (rest[0] === 'clear') {
+        clearHistory();
+        console.log('已清空播报历史');
+        return;
+      }
+      let limit = 20;
+      const nIdx = rest.indexOf('-n');
+      if (nIdx !== -1 && rest[nIdx + 1]) limit = Number.parseInt(rest[nIdx + 1], 10) || 20;
+      const items = readHistory(limit);
+      if (items.length === 0) {
+        console.log('暂无播报记录');
+        return;
+      }
+      for (const item of items) {
+        const time = formatLocalTime(item.ts);
+        const tag = `${item.source}${item.project ? `/${item.project}` : ''}`;
+        console.log(`[${time}] [${tag}] (${item.style}/${item.mode}/${item.outcome}/${item.engine}) ${item.text}`);
+      }
+      return;
+    }
+    case 'cache': {
+      if (rest[0] === 'clear') {
+        const n = clearCache();
+        console.log(`已清理 ${n} 个缓存音频文件`);
+        return;
+      }
+      const st = getCacheStats();
+      console.log(`缓存音频：${st.files} 个文件 (${(st.totalBytes / 1024).toFixed(1)} KB)`);
+      return;
+    }
+    case 'config':
+      await cmdConfig(rest);
+      return;
+    case 'test': {
+      const parsed = parseAlertArgs(rest);
+      const text = parsed.text || '语音提醒测试，DeepSeek 语音合成工作正常';
+      const res = await dispatchAlert({
+        ...parsed,
+        source: parsed.source || 'cli',
+        style: parsed.style || 'done',
+        mode: 'direct',
+        text,
+        force: true,
+        wait: true,
+      });
+      console.log(`测试完成: outcome=${res.outcome}, engine=${res.engine}, speed=${res.speed ?? 1}x, dsp=${res.dsp || 'none'}, cached=${res.cached}, latency=${res.latencyMs}ms${res.output ? `, output=${res.output}` : ''}${res.detail ? `, detail=${res.detail}` : ''}`);
+      if (!res.ok) process.exitCode = 1;
+      return;
+    }
+    default: {
+      const opts = parseAlertArgs(argv);
+      const res = await dispatchAlert(opts);
+      if (opts.wait) {
+        console.log(JSON.stringify(res));
+      }
+    }
+  }
+}
+
+main().catch((err) => {
+  console.error(`voice-alert 错误: ${err?.message || err}`);
+  process.exit(1);
+});
